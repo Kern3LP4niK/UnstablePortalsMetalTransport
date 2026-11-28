@@ -22,15 +22,21 @@ namespace UnstablePortalsMetalTransport
 
         internal static ConfigEntry<int> SurtlingCoreCost { get; private set; }
         internal static ConfigEntry<int> GreydwarfEyeCost { get; private set; }
+        internal static ConfigEntry<string> CustomItemCosts { get; private set; }
+        internal static ConfigEntry<bool> ChargeStableTravel { get; private set; }
+        internal static ConfigEntry<string> StableTravelItemCosts { get; private set; }
         internal static ConfigEntry<float> PortalDamagePercent { get; private set; }
         internal static ConfigEntry<bool> DamageSourcePortal { get; private set; }
         internal static ConfigEntry<bool> DamageDestinationPortal { get; private set; }
         internal static ConfigEntry<bool> PreventSourcePortalDestruction { get; private set; }
+        internal static ConfigEntry<float> MinimumSourcePortalHealthPercent { get; private set; }
         internal static ConfigEntry<float> PlayerDamageMaxHealthPercent { get; private set; }
         internal static ConfigEntry<float> PlayerDamageCurrentHealthPercent { get; private set; }
         internal static ConfigEntry<float> PlayerDamageFlat { get; private set; }
+        internal static ConfigEntry<bool> PreventPlayerDeath { get; private set; }
         internal static ConfigEntry<bool> InverseRunePulse { get; private set; }
         internal static ConfigEntry<float> RuneBrightnessMultiplier { get; private set; }
+        internal static ConfigEntry<bool> EnableHealthSensitiveEffects { get; private set; }
         internal static ConfigEntry<bool> EnableUnstableSound { get; private set; }
         internal static ConfigEntry<float> MinimumPitchMultiplier { get; private set; }
         internal static ConfigEntry<float> MaximumPitchMultiplier { get; private set; }
@@ -42,15 +48,30 @@ namespace UnstablePortalsMetalTransport
                 "SurtlingCoreCost",
                 1,
                 new ConfigDescription(
-                    "Surtling Cores consumed after a successful restricted-item portal trip.",
+                    "Fallback Surtling Core cost used when CustomItemCosts is blank.",
                     new AcceptableValueRange<int>(0, 100)));
             GreydwarfEyeCost = Config.Bind(
                 "Toll",
                 "GreydwarfEyeCost",
                 5,
                 new ConfigDescription(
-                    "Greydwarf Eyes consumed after a successful restricted-item portal trip.",
+                    "Fallback Greydwarf Eye cost used when CustomItemCosts is blank.",
                     new AcceptableValueRange<int>(0, 1000)));
+            CustomItemCosts = Config.Bind(
+                "Toll",
+                "CustomItemCosts",
+                "",
+                "Optional complete toll recipe using prefab names and quantities, for example Coins:20,Ruby:2. Separate entries with commas or semicolons. When blank, SurtlingCoreCost and GreydwarfEyeCost are used for backward compatibility.");
+            ChargeStableTravel = Config.Bind(
+                "Toll",
+                "ChargeStableTravel",
+                false,
+                "Require a separate toll for otherwise normal, stable portal travel. Stable trips do not trigger instability effects or damage.");
+            StableTravelItemCosts = Config.Bind(
+                "Toll",
+                "StableTravelItemCosts",
+                "GreydwarfEye:5",
+                "Complete stable-travel toll recipe using the same PrefabName:Quantity format as CustomItemCosts.");
             PortalDamagePercent = Config.Bind(
                 "Portal Damage",
                 "DamagePercent",
@@ -73,6 +94,13 @@ namespace UnstablePortalsMetalTransport
                 "PreventSourcePortalDestruction",
                 false,
                 "Block restricted-item travel before payment when the configured damage would destroy the source portal. This does not inspect or protect the destination portal.");
+            MinimumSourcePortalHealthPercent = Config.Bind(
+                "Portal Damage",
+                "MinimumSourcePortalHealthPercent",
+                0f,
+                new ConfigDescription(
+                    "When source protection is enabled, also block a trip that would leave the source portal below this percentage of maximum health. Zero only prevents destruction.",
+                    new AcceptableValueRange<float>(0f, 100f)));
             PlayerDamageMaxHealthPercent = Config.Bind(
                 "Player Damage",
                 "MaxHealthPercent",
@@ -94,6 +122,11 @@ namespace UnstablePortalsMetalTransport
                 new ConfigDescription(
                     "Flat player damage added after the percentage-based damage for a successful paid trip.",
                     new AcceptableValueRange<float>(0f, 10000f)));
+            PreventPlayerDeath = Config.Bind(
+                "Player Damage",
+                "PreventPlayerDeath",
+                false,
+                "Cap configured unstable-travel player damage so it cannot reduce the player below 1 HP.");
             InverseRunePulse = Config.Bind(
                 "Visuals",
                 "InverseRunePulse",
@@ -106,6 +139,11 @@ namespace UnstablePortalsMetalTransport
                 new ConfigDescription(
                     "HDR brightness multiplier for the pulsing frame emission/runes.",
                     new AcceptableValueRange<float>(0.5f, 10f)));
+            EnableHealthSensitiveEffects = Config.Bind(
+                "Visuals",
+                "EnableHealthSensitiveEffects",
+                true,
+                "Accelerate and dark-orange-bias the unstable portal pulse and pitch wobble as source portal health falls.");
             EnableUnstableSound = Config.Bind(
                 "Audio",
                 "EnableUnstableSound",
@@ -162,6 +200,7 @@ namespace UnstablePortalsMetalTransport
         private static readonly TimeSpan PendingTripLifetime = TimeSpan.FromSeconds(3);
         private static readonly TimeSpan PendingDamageLifetime = TimeSpan.FromSeconds(20);
         private static readonly TimeSpan AudioCaptureRetryInterval = TimeSpan.FromSeconds(1);
+        private static readonly TimeSpan PortalHealthSampleInterval = TimeSpan.FromMilliseconds(500);
         private static readonly ConditionalWeakTable<object, PendingTrip> PendingTrips =
             new ConditionalWeakTable<object, PendingTrip>();
         private static readonly ConditionalWeakTable<object, PortalVisualState> PortalVisualStates =
@@ -177,6 +216,14 @@ namespace UnstablePortalsMetalTransport
         private static Type _zNetSceneType;
         private static Type _audioSourceType;
         private static DateTime _nextDamagePollUtc;
+        private static string _cachedCustomItemCosts;
+        private static int _cachedCoreCost = int.MinValue;
+        private static int _cachedEyeCost = int.MinValue;
+        private static TollRecipe _cachedTollRecipe;
+        private static string _lastTollConfigurationWarning;
+        private static string _cachedStableItemCosts;
+        private static TollRecipe _cachedStableTollRecipe;
+        private static string _lastStableTollConfigurationWarning;
 
         [ThreadStatic]
         private static object _portalBeingUpdated;
@@ -187,12 +234,20 @@ namespace UnstablePortalsMetalTransport
         [ThreadStatic]
         private static bool _sourcePortalTravelBlocked;
 
+        [ThreadStatic]
+        private static object _portalBeingTeleported;
+
+        [ThreadStatic]
+        private static bool _checkingNormalEligibility;
+
         private sealed class PendingTrip
         {
             public DateTime ExpiresUtc;
             public object Inventory;
             public object SourcePortal;
             public object DestinationPortalId;
+            public TollRecipe Toll;
+            public bool IsUnstable;
             public bool EligibilityOverrideUsed;
         }
 
@@ -208,8 +263,20 @@ namespace UnstablePortalsMetalTransport
             public object Inventory;
             public bool HasEligibleRestrictedItem;
             public bool HasAbsoluteRestriction;
-            public int CoreCount;
-            public int EyeCount;
+            public readonly List<object> Items = new List<object>();
+        }
+
+        private sealed class TollRequirement
+        {
+            public string PrefabName;
+            public int Amount;
+        }
+
+        private sealed class TollRecipe
+        {
+            public readonly List<TollRequirement> Requirements = new List<TollRequirement>();
+            public bool IsValid = true;
+            public string Error;
         }
 
         private sealed class ParticleVisualState
@@ -245,6 +312,11 @@ namespace UnstablePortalsMetalTransport
             public bool AudioMissingDiagnosticLogged;
             public bool AudioRecoveryLogged;
             public bool TollEffectActive;
+            public float HealthRatio = 1f;
+            public bool NextTripWouldBeBlocked;
+            public DateTime NextHealthSampleUtc;
+            public double PulsePhase;
+            public DateTime LastPulseUtc;
         }
 
         internal static void Install(Harmony harmony, ManualLogSource log)
@@ -307,7 +379,8 @@ namespace UnstablePortalsMetalTransport
             HarmonyMethod updatePortalPrefix = PatchMethod(nameof(PortalUpdatePrefix));
             HarmonyMethod updatePortalPostfix = PatchMethod(nameof(PortalUpdatePostfix));
 
-            harmony.Patch(portalTeleport, prefix: portalPrefix, postfix: portalPostfix);
+            // A finalizer clears travel context even if the game or another patch throws.
+            harmony.Patch(portalTeleport, prefix: portalPrefix, finalizer: portalPostfix);
             harmony.Patch(isTeleportable, postfix: teleportablePostfix);
             harmony.Patch(playerTeleportTo, postfix: teleportToPostfix);
             harmony.Patch(updatePortal, prefix: updatePortalPrefix, postfix: updatePortalPostfix);
@@ -335,47 +408,61 @@ namespace UnstablePortalsMetalTransport
             return type;
         }
 
-        private static void PortalTeleportPrefix(object __instance, object[] __args)
+        private static bool PortalTeleportPrefix(object __instance, object[] __args)
         {
             _sourcePortalTravelBlocked = false;
             object player = FindPlayer(__args);
             if (player == null || !IsLocalPlayer(player))
             {
-                return;
+                return true;
             }
 
+            _portalBeingTeleported = __instance;
             RemovePendingTrip(player);
-            if (ReadBoolField(__instance, "m_allowAllItems"))
-            {
-                return;
-            }
-
             InventorySnapshot snapshot = ReadInventory(player);
-            if (snapshot == null || !snapshot.HasEligibleRestrictedItem || snapshot.HasAbsoluteRestriction)
+            if (snapshot == null || snapshot.HasAbsoluteRestriction)
             {
-                return;
+                return true;
             }
 
-            if (!HasRequiredToll(snapshot))
+            bool allowAllItems = ReadBoolField(__instance, "m_allowAllItems");
+            bool unstableTravel = !allowAllItems && snapshot.HasEligibleRestrictedItem &&
+                                  !IsNormallyTeleportable(player, allowAllItems);
+            if (!unstableTravel && !ConfiguredChargeStableTravel)
             {
-                ShowCenterMessage(player, "You need " + DescribeToll() +
-                    " to use a portal while carrying metal.");
-                return;
+                return true;
             }
 
-            if (WouldDestroySourcePortal(__instance))
+            TollRecipe toll = unstableTravel
+                ? GetConfiguredToll()
+                : GetConfiguredStableToll();
+            if (!HasRequiredToll(snapshot, toll))
+            {
+                string purpose = unstableTravel
+                    ? " to use a portal while carrying metal."
+                    : " for stable portal travel.";
+                ShowCenterMessage(player, "You need " + DescribeToll(toll) + purpose);
+                return false;
+            }
+
+            string sourceHealthBlockMessage;
+            if (unstableTravel && ShouldBlockSourcePortalTravel(
+                    __instance,
+                    out sourceHealthBlockMessage))
             {
                 _sourcePortalTravelBlocked = true;
-                ShowCenterMessage(player,
-                    "Travel blocked: the instability would destroy this portal.");
-                return;
+                ShowCenterMessage(player, sourceHealthBlockMessage);
+                return false;
             }
 
             SetPendingTrip(
                 player,
                 snapshot.Inventory,
                 __instance,
-                GetConnectedPortalId(__instance));
+                GetConnectedPortalId(__instance),
+                toll,
+                unstableTravel);
+            return true;
         }
 
         private static void PortalTeleportPostfix(object[] __args)
@@ -393,6 +480,7 @@ namespace UnstablePortalsMetalTransport
             finally
             {
                 _sourcePortalTravelBlocked = false;
+                _portalBeingTeleported = null;
             }
         }
 
@@ -428,7 +516,7 @@ namespace UnstablePortalsMetalTransport
                 return;
             }
 
-            float purpleBlend = GetPulseBlend(DateTime.UtcNow);
+            DateTime now = DateTime.UtcNow;
             for (int index = ActiveVisualPortals.Count - 1; index >= 0; index--)
             {
                 object portal = ActiveVisualPortals[index].Target;
@@ -451,6 +539,8 @@ namespace UnstablePortalsMetalTransport
 
                 try
                 {
+                    RefreshPortalHealthState(portal, state, now, false);
+                    float purpleBlend = GetPulseBlend(now, state);
                     ApplyPortalPulseFrame(portal, state, purpleBlend);
                 }
                 catch (Exception exception)
@@ -464,23 +554,43 @@ namespace UnstablePortalsMetalTransport
             }
         }
 
-        private static void HumanoidIsTeleportablePostfix(object __instance, ref bool __result)
+        private static void HumanoidIsTeleportablePostfix(
+            object __instance,
+            object[] __args,
+            ref bool __result)
         {
-            if (__result || __instance == null || !_playerType.IsInstanceOfType(__instance) ||
+            if (_checkingNormalEligibility || __instance == null || !_playerType.IsInstanceOfType(__instance) ||
                 !IsLocalPlayer(__instance))
             {
                 return;
             }
 
             InventorySnapshot snapshot = ReadInventory(__instance);
-            if (snapshot == null || !snapshot.HasEligibleRestrictedItem ||
-                snapshot.HasAbsoluteRestriction || !HasRequiredToll(snapshot))
+            if (snapshot == null || snapshot.HasAbsoluteRestriction)
             {
                 return;
             }
 
-            if (_sourcePortalTravelBlocked ||
-                (_portalBeingUpdated != null && WouldDestroySourcePortal(_portalBeingUpdated)))
+            bool allowAllItems = __args != null && __args.Length > 0 &&
+                                 __args[0] is bool && (bool)__args[0];
+            bool unstableTravel = !allowAllItems && snapshot.HasEligibleRestrictedItem && !__result;
+            if (!unstableTravel)
+            {
+                if (ConfiguredChargeStableTravel &&
+                    (_portalBeingUpdated != null || _portalBeingTeleported != null) &&
+                    !HasRequiredToll(snapshot, GetConfiguredStableToll()))
+                {
+                    __result = false;
+                }
+                return;
+            }
+
+            if (__result || !HasRequiredToll(snapshot, GetConfiguredToll()))
+            {
+                return;
+            }
+
+            if (_sourcePortalTravelBlocked)
             {
                 return;
             }
@@ -509,15 +619,28 @@ namespace UnstablePortalsMetalTransport
             }
 
             PendingTrip trip = GetPendingTrip(__instance);
-            if (trip == null || !trip.EligibilityOverrideUsed)
+            if (trip == null || (trip.IsUnstable && !trip.EligibilityOverrideUsed))
             {
                 return;
             }
 
-            if (!ConsumeToll(trip.Inventory))
+            if (!ConsumeToll(trip.Inventory, trip.Toll))
             {
                 _log.LogWarning("Portal travel succeeded, but the configured toll could not be removed.");
                 RemovePendingTrip(__instance);
+                return;
+            }
+
+            RemovePendingTrip(__instance);
+            string tollDescription = DescribeToll(trip.Toll);
+            if (trip.Toll != null && trip.Toll.Requirements.Count > 0)
+            {
+                ShowCenterMessage(__instance, "The portal consumes " + tollDescription + ".");
+            }
+
+            if (!trip.IsUnstable)
+            {
+                _log.LogInfo("Charged " + tollDescription + " for stable portal travel.");
                 return;
             }
 
@@ -531,14 +654,27 @@ namespace UnstablePortalsMetalTransport
                 QueueDestinationDamage(trip.DestinationPortalId, damagePercent);
             }
 
-            RemovePendingTrip(__instance);
-            string toll = DescribeToll();
-            if (ConfiguredCoreCost > 0 || ConfiguredEyeCost > 0)
-            {
-                ShowCenterMessage(__instance, "The portal consumes " + toll + ".");
-            }
-            _log.LogInfo("Charged " + toll + " for restricted-item portal travel.");
+            _log.LogInfo("Charged " + tollDescription + " for restricted-item portal travel.");
             ApplyPlayerDamage(__instance);
+        }
+
+        private static bool IsNormallyTeleportable(object player, bool allowAllItems)
+        {
+            bool previousCheck = _checkingNormalEligibility;
+            try
+            {
+                // Consult the game's current rules without applying our own toll override.
+                // World modifiers and other mods may already permit restricted cargo.
+                _checkingNormalEligibility = true;
+                MethodInfo method = player.GetType().GetMethod(
+                    "IsTeleportable", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+                    null, new[] { typeof(bool) }, null);
+                return method != null && (bool)method.Invoke(player, new object[] { allowAllItems });
+            }
+            finally
+            {
+                _checkingNormalEligibility = previousCheck;
+            }
         }
 
         private static object FindPlayer(object[] arguments)
@@ -585,7 +721,10 @@ namespace UnstablePortalsMetalTransport
             if (active)
             {
                 AddActivePortal(portal, state);
-                ApplyPortalPulseFrame(portal, state, GetPulseBlend(DateTime.UtcNow));
+                DateTime now = DateTime.UtcNow;
+                state.LastPulseUtc = default(DateTime);
+                RefreshPortalHealthState(portal, state, now, true);
+                ApplyPortalPulseFrame(portal, state, GetPulseBlend(now, state));
                 return;
             }
 
@@ -643,6 +782,7 @@ namespace UnstablePortalsMetalTransport
             PortalVisualState state,
             float purpleBlend)
         {
+            purpleBlend = GetHealthAdjustedPurpleBlend(state, purpleBlend);
             if (state.ColorConstructor != null)
             {
                 object portalColor = CreateBlendedPulseColor(state, purpleBlend);
@@ -722,10 +862,6 @@ namespace UnstablePortalsMetalTransport
                 }
             }
 
-            if (state.AudioSources.Count == 0)
-            {
-                state.NextAudioCaptureUtc = now + AudioCaptureRetryInterval;
-            }
         }
 
         private static void RestorePortalAudio(PortalVisualState state)
@@ -752,12 +888,83 @@ namespace UnstablePortalsMetalTransport
             state.AudioPitchModified = false;
         }
 
-        private static float GetPulseBlend(DateTime utcNow)
+        private static float GetPulseBlend(DateTime utcNow, PortalVisualState state)
         {
-            const double cycleSeconds = 2.6d;
-            double seconds = utcNow.Ticks / (double)TimeSpan.TicksPerSecond;
-            double phase = (seconds % cycleSeconds) / cycleSeconds;
-            return (float)(0.5d - 0.5d * Math.Cos(phase * Math.PI * 2d));
+            // Keep phase independent of frequency so health changes cannot jump the pulse.
+            if (state.LastPulseUtc != default(DateTime))
+            {
+                double elapsed = Math.Max(0d, (utcNow - state.LastPulseUtc).TotalSeconds);
+                state.PulsePhase = (state.PulsePhase +
+                    elapsed / GetPulseCycleSeconds(state.HealthRatio)) % 1d;
+            }
+            state.LastPulseUtc = utcNow;
+            return (float)(0.5d - 0.5d * Math.Cos(state.PulsePhase * Math.PI * 2d));
+        }
+
+        private static double GetPulseCycleSeconds(float healthRatio)
+        {
+            if (!ConfiguredHealthSensitiveEffects)
+            {
+                return 2.6d;
+            }
+
+            float clampedHealth = Math.Max(0f, Math.Min(1f, healthRatio));
+            float stress = 1f - clampedHealth;
+            return 2.6d - 1.95d * stress;
+        }
+
+        private static float GetHealthAdjustedPurpleBlend(
+            PortalVisualState state,
+            float purpleBlend)
+        {
+            float clampedBlend = Math.Max(0f, Math.Min(1f, purpleBlend));
+            if (!ConfiguredHealthSensitiveEffects || state == null)
+            {
+                return clampedBlend;
+            }
+
+            float health = Math.Max(0f, Math.Min(1f, state.HealthRatio));
+            float maximumPurple = 1f - 0.55f * (1f - health);
+            if (state.NextTripWouldBeBlocked)
+            {
+                maximumPurple = Math.Min(maximumPurple, 0.25f);
+            }
+            return clampedBlend * maximumPurple;
+        }
+
+        private static void RefreshPortalHealthState(
+            object portal,
+            PortalVisualState state,
+            DateTime utcNow,
+            bool force)
+        {
+            if (!ConfiguredHealthSensitiveEffects)
+            {
+                state.HealthRatio = 1f;
+                state.NextTripWouldBeBlocked = false;
+                return;
+            }
+            if (!force && utcNow < state.NextHealthSampleUtc)
+            {
+                return;
+            }
+
+            state.NextHealthSampleUtc = utcNow + PortalHealthSampleInterval;
+            object wearNTear = FindComponent(portal, _wearNTearType);
+            float currentHealth;
+            float maximumHealth;
+            if (wearNTear == null ||
+                !TryReadPortalHealth(wearNTear, out currentHealth, out maximumHealth) ||
+                maximumHealth <= 0f)
+            {
+                state.HealthRatio = 1f;
+                state.NextTripWouldBeBlocked = false;
+                return;
+            }
+
+            state.HealthRatio = Math.Max(0f, Math.Min(1f, currentHealth / maximumHealth));
+            state.NextTripWouldBeBlocked =
+                GetSourcePortalHealthBlockMessage(currentHealth, maximumHealth) != null;
         }
 
         private static object CreateBlendedPulseColor(
@@ -999,6 +1206,15 @@ namespace UnstablePortalsMetalTransport
             }
         }
 
+        private static bool ConfiguredChargeStableTravel
+        {
+            get
+            {
+                return UnstablePortalsMetalTransportPlugin.ChargeStableTravel != null &&
+                       UnstablePortalsMetalTransportPlugin.ChargeStableTravel.Value;
+            }
+        }
+
         private static float ConfiguredDamagePercent
         {
             get
@@ -1037,6 +1253,17 @@ namespace UnstablePortalsMetalTransport
             }
         }
 
+        private static float ConfiguredMinimumSourcePortalHealthPercent
+        {
+            get
+            {
+                float value = UnstablePortalsMetalTransportPlugin.MinimumSourcePortalHealthPercent == null
+                    ? 0f
+                    : UnstablePortalsMetalTransportPlugin.MinimumSourcePortalHealthPercent.Value;
+                return Math.Max(0f, Math.Min(100f, value));
+            }
+        }
+
         private static float ConfiguredPlayerDamageMaxHealthPercent
         {
             get
@@ -1070,6 +1297,15 @@ namespace UnstablePortalsMetalTransport
             }
         }
 
+        private static bool ConfiguredPreventPlayerDeath
+        {
+            get
+            {
+                return UnstablePortalsMetalTransportPlugin.PreventPlayerDeath != null &&
+                       UnstablePortalsMetalTransportPlugin.PreventPlayerDeath.Value;
+            }
+        }
+
         private static bool ConfiguredInverseRunePulse
         {
             get
@@ -1087,6 +1323,15 @@ namespace UnstablePortalsMetalTransport
                     ? 3f
                     : UnstablePortalsMetalTransportPlugin.RuneBrightnessMultiplier.Value;
                 return Math.Max(0.5f, Math.Min(10f, value));
+            }
+        }
+
+        private static bool ConfiguredHealthSensitiveEffects
+        {
+            get
+            {
+                return UnstablePortalsMetalTransportPlugin.EnableHealthSensitiveEffects == null ||
+                       UnstablePortalsMetalTransportPlugin.EnableHealthSensitiveEffects.Value;
             }
         }
 
@@ -1121,25 +1366,211 @@ namespace UnstablePortalsMetalTransport
             }
         }
 
-        private static bool HasRequiredToll(InventorySnapshot snapshot)
+        private static TollRecipe GetConfiguredToll()
         {
-            return snapshot.CoreCount >= ConfiguredCoreCost && snapshot.EyeCount >= ConfiguredEyeCost;
+            string customCosts = UnstablePortalsMetalTransportPlugin.CustomItemCosts == null
+                ? ""
+                : (UnstablePortalsMetalTransportPlugin.CustomItemCosts.Value ?? "").Trim();
+            int coreCost = ConfiguredCoreCost;
+            int eyeCost = ConfiguredEyeCost;
+            if (_cachedTollRecipe != null &&
+                string.Equals(customCosts, _cachedCustomItemCosts, StringComparison.Ordinal) &&
+                coreCost == _cachedCoreCost && eyeCost == _cachedEyeCost)
+            {
+                return _cachedTollRecipe;
+            }
+
+            TollRecipe recipe = string.IsNullOrWhiteSpace(customCosts)
+                ? CreateLegacyTollRecipe(coreCost, eyeCost)
+                : ParseCustomTollRecipe(customCosts);
+            _cachedCustomItemCosts = customCosts;
+            _cachedCoreCost = coreCost;
+            _cachedEyeCost = eyeCost;
+            _cachedTollRecipe = recipe;
+
+            if (!recipe.IsValid && !string.Equals(
+                    _lastTollConfigurationWarning,
+                    customCosts,
+                    StringComparison.Ordinal))
+            {
+                _lastTollConfigurationWarning = customCosts;
+                _log.LogWarning(
+                    "Invalid Toll.CustomItemCosts configuration: " + recipe.Error +
+                    " Restricted-item portal travel will remain blocked until it is corrected.");
+            }
+
+            return recipe;
         }
 
-        private static string DescribeToll()
+        private static TollRecipe GetConfiguredStableToll()
         {
-            List<string> parts = new List<string>();
-            if (ConfiguredCoreCost > 0)
+            string configuredCosts = UnstablePortalsMetalTransportPlugin.StableTravelItemCosts == null
+                ? "GreydwarfEye:5"
+                : (UnstablePortalsMetalTransportPlugin.StableTravelItemCosts.Value ?? "").Trim();
+            if (_cachedStableTollRecipe != null && string.Equals(
+                    configuredCosts,
+                    _cachedStableItemCosts,
+                    StringComparison.Ordinal))
             {
-                parts.Add(ConfiguredCoreCost + " Surtling " +
-                    (ConfiguredCoreCost == 1 ? "Core" : "Cores"));
+                return _cachedStableTollRecipe;
             }
-            if (ConfiguredEyeCost > 0)
+
+            TollRecipe recipe = string.IsNullOrWhiteSpace(configuredCosts)
+                ? new TollRecipe()
+                : ParseCustomTollRecipe(configuredCosts);
+            _cachedStableItemCosts = configuredCosts;
+            _cachedStableTollRecipe = recipe;
+
+            if (!recipe.IsValid && !string.Equals(
+                    _lastStableTollConfigurationWarning,
+                    configuredCosts,
+                    StringComparison.Ordinal))
             {
-                parts.Add(ConfiguredEyeCost + " Greydwarf " +
-                    (ConfiguredEyeCost == 1 ? "Eye" : "Eyes"));
+                _lastStableTollConfigurationWarning = configuredCosts;
+                _log.LogWarning(
+                    "Invalid Toll.StableTravelItemCosts configuration: " + recipe.Error +
+                    " Stable portal travel will remain blocked until it is corrected.");
             }
-            return parts.Count == 0 ? "no items" : string.Join(" and ", parts.ToArray());
+
+            return recipe;
+        }
+
+        private static TollRecipe CreateLegacyTollRecipe(int coreCost, int eyeCost)
+        {
+            TollRecipe recipe = new TollRecipe();
+            if (coreCost > 0)
+            {
+                recipe.Requirements.Add(new TollRequirement
+                {
+                    PrefabName = CorePrefabName,
+                    Amount = coreCost
+                });
+            }
+            if (eyeCost > 0)
+            {
+                recipe.Requirements.Add(new TollRequirement
+                {
+                    PrefabName = EyePrefabName,
+                    Amount = eyeCost
+                });
+            }
+            return recipe;
+        }
+
+        private static TollRecipe ParseCustomTollRecipe(string configuredValue)
+        {
+            TollRecipe recipe = new TollRecipe();
+            Dictionary<string, TollRequirement> requirements =
+                new Dictionary<string, TollRequirement>(StringComparer.OrdinalIgnoreCase);
+            string[] entries = configuredValue.Split(new[] { ',', ';' });
+            foreach (string untrimmedEntry in entries)
+            {
+                string entry = untrimmedEntry.Trim();
+                int separator = entry.IndexOf(':');
+                if (entry.Length == 0 || separator <= 0 || separator != entry.LastIndexOf(':'))
+                {
+                    return InvalidTollRecipe(
+                        "each entry must use PrefabName:Quantity (problem entry: '" + entry + "').");
+                }
+
+                string prefabName = entry.Substring(0, separator).Trim();
+                string amountText = entry.Substring(separator + 1).Trim();
+                int amount;
+                if (prefabName.Length == 0 || !int.TryParse(amountText, out amount) || amount <= 0)
+                {
+                    return InvalidTollRecipe(
+                        "quantities must be positive whole numbers (problem entry: '" + entry + "').");
+                }
+
+                TollRequirement requirement;
+                if (requirements.TryGetValue(prefabName, out requirement))
+                {
+                    if (requirement.Amount > int.MaxValue - amount)
+                    {
+                        return InvalidTollRecipe(
+                            "the combined quantity for '" + prefabName + "' is too large.");
+                    }
+                    requirement.Amount += amount;
+                    continue;
+                }
+
+                requirement = new TollRequirement
+                {
+                    PrefabName = prefabName,
+                    Amount = amount
+                };
+                requirements.Add(prefabName, requirement);
+                recipe.Requirements.Add(requirement);
+            }
+            return recipe;
+        }
+
+        private static TollRecipe InvalidTollRecipe(string error)
+        {
+            return new TollRecipe
+            {
+                IsValid = false,
+                Error = error
+            };
+        }
+
+        private static bool HasRequiredToll(InventorySnapshot snapshot, TollRecipe toll)
+        {
+            if (snapshot == null || toll == null || !toll.IsValid)
+            {
+                return false;
+            }
+
+            return toll.Requirements.All(requirement =>
+                CountItems(snapshot.Items, item => ItemMatchesRequirement(item, requirement)) >=
+                requirement.Amount);
+        }
+
+        private static string DescribeToll(TollRecipe toll)
+        {
+            if (toll == null || !toll.IsValid)
+            {
+                return "a valid configured toll";
+            }
+
+            List<string> parts = toll.Requirements
+                .Select(DescribeTollRequirement)
+                .ToList();
+            if (parts.Count == 0)
+            {
+                return "no items";
+            }
+            if (parts.Count == 1)
+            {
+                return parts[0];
+            }
+            if (parts.Count == 2)
+            {
+                return parts[0] + " and " + parts[1];
+            }
+            return string.Join(", ", parts.Take(parts.Count - 1).ToArray()) +
+                   ", and " + parts[parts.Count - 1];
+        }
+
+        private static string DescribeTollRequirement(TollRequirement requirement)
+        {
+            if (string.Equals(
+                    requirement.PrefabName,
+                    CorePrefabName,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                return requirement.Amount + " Surtling " +
+                       (requirement.Amount == 1 ? "Core" : "Cores");
+            }
+            if (string.Equals(
+                    requirement.PrefabName,
+                    EyePrefabName,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                return requirement.Amount + " Greydwarf " +
+                       (requirement.Amount == 1 ? "Eye" : "Eyes");
+            }
+            return requirement.Amount + " " + requirement.PrefabName;
         }
 
         private static object GetConnectedPortalId(object portal)
@@ -1325,8 +1756,11 @@ namespace UnstablePortalsMetalTransport
             }
         }
 
-        private static bool WouldDestroySourcePortal(object sourcePortal)
+        private static bool ShouldBlockSourcePortalTravel(
+            object sourcePortal,
+            out string message)
         {
+            message = null;
             if (!ConfiguredPreventSourcePortalDestruction || !ConfiguredDamageSource ||
                 ConfiguredDamagePercent <= 0f)
             {
@@ -1341,24 +1775,61 @@ namespace UnstablePortalsMetalTransport
                 if (wearNTear == null ||
                     !TryReadPortalHealth(wearNTear, out currentHealth, out maximumHealth))
                 {
-                    _log.LogDebug(
-                        "Source-portal destruction prevention could not read portal health; travel was not blocked.");
-                    return false;
+                    message = "Travel blocked: cannot verify source portal health while source protection is enabled.";
+                    return true;
                 }
 
-                float damage = maximumHealth * ConfiguredDamagePercent / 100f;
-                return damage > 0f && damage >= currentHealth;
+                message = GetSourcePortalHealthBlockMessage(currentHealth, maximumHealth);
+                return message != null;
             }
             catch (Exception exception)
             {
                 _log.LogDebug(
                     "Source-portal destruction prevention could not inspect the portal: " +
                     exception.Message);
-                return false;
+                message = "Travel blocked: cannot verify source portal health while source protection is enabled.";
+                return true;
             }
         }
 
+        private static string GetSourcePortalHealthBlockMessage(
+            float currentHealth,
+            float maximumHealth)
+        {
+            if (!ConfiguredPreventSourcePortalDestruction || !ConfiguredDamageSource ||
+                ConfiguredDamagePercent <= 0f || maximumHealth <= 0f)
+            {
+                return null;
+            }
+
+            float damage = maximumHealth * ConfiguredDamagePercent / 100f;
+            float remainingHealth = currentHealth - damage;
+            if (remainingHealth <= 0f)
+            {
+                return "Travel blocked: the instability would destroy this portal.";
+            }
+
+            float remainingPercent = remainingHealth / maximumHealth * 100f;
+            if (remainingPercent + 0.0001f < ConfiguredMinimumSourcePortalHealthPercent)
+            {
+                return "Travel blocked: source portal health would fall below the " +
+                       ConfiguredMinimumSourcePortalHealthPercent.ToString("0.##") +
+                       "% reserve.";
+            }
+            return null;
+        }
+
         private static bool TryReadPortalHealth(
+            object wearNTear,
+            out float currentHealth,
+            out float maximumHealth)
+        {
+            return TryReadPortalHealthCore(wearNTear, out currentHealth, out maximumHealth) &&
+                maximumHealth > 0f && !float.IsNaN(maximumHealth) && !float.IsInfinity(maximumHealth) &&
+                currentHealth >= 0f && !float.IsNaN(currentHealth) && !float.IsInfinity(currentHealth);
+        }
+
+        private static bool TryReadPortalHealthCore(
             object wearNTear,
             out float currentHealth,
             out float maximumHealth)
@@ -1372,18 +1843,20 @@ namespace UnstablePortalsMetalTransport
                 return false;
             }
             maximumHealth = Convert.ToSingle(maximumHealthValue);
-            if (maximumHealth <= 0f)
+            if (maximumHealth <= 0f || float.IsNaN(maximumHealth) || float.IsInfinity(maximumHealth))
             {
                 return false;
             }
 
-            if (TryInvokeFloatMethod(wearNTear, "GetHealth", out currentHealth))
+            if (TryInvokeFloatMethod(wearNTear, "GetHealth", out currentHealth) &&
+                !float.IsNaN(currentHealth) && !float.IsInfinity(currentHealth))
             {
                 return true;
             }
 
             float healthPercentage;
-            if (TryInvokeFloatMethod(wearNTear, "GetHealthPercentage", out healthPercentage))
+            if (TryInvokeFloatMethod(wearNTear, "GetHealthPercentage", out healthPercentage) &&
+                !float.IsNaN(healthPercentage) && !float.IsInfinity(healthPercentage))
             {
                 currentHealth = maximumHealth * healthPercentage;
                 return true;
@@ -1486,6 +1959,10 @@ namespace UnstablePortalsMetalTransport
                 float damage = maximumHealth * maxHealthPercent / 100f +
                                currentHealth * currentHealthPercent / 100f +
                                flatDamage;
+                if (ConfiguredPreventPlayerDeath)
+                {
+                    damage = Math.Min(damage, Math.Max(0f, currentHealth - 1f));
+                }
                 if (damage <= 0f)
                 {
                     return;
@@ -1681,15 +2158,7 @@ namespace UnstablePortalsMetalTransport
                     {
                         continue;
                     }
-
-                    if (IsSurtlingCore(item))
-                    {
-                        snapshot.CoreCount += stack;
-                    }
-                    if (IsGreydwarfEye(item))
-                    {
-                        snapshot.EyeCount += stack;
-                    }
+                    snapshot.Items.Add(item);
 
                     object shared = ReadField(item, "m_shared");
                     if (shared == null)
@@ -1724,114 +2193,179 @@ namespace UnstablePortalsMetalTransport
             return getAllItems == null ? null : getAllItems.Invoke(inventory, null) as IEnumerable;
         }
 
-        private static bool ConsumeToll(object inventory)
+        private sealed class TollDebit
         {
+            public object Item;
+            public FieldInfo StackField;
+            public int OriginalStack;
+            public int Amount;
+        }
+
+        private static bool ConsumeToll(object inventory, TollRecipe toll)
+        {
+            IList liveItems = null;
+            object[] originalItems = null;
+            List<TollDebit> plan = new List<TollDebit>();
+            bool mutationStarted = false;
             try
             {
-                IEnumerable items = GetAllItems(inventory);
-                if (items == null)
+                if (toll == null || !toll.IsValid)
                 {
                     return false;
                 }
+                if (toll.Requirements.Count == 0)
+                {
+                    return true;
+                }
 
-                List<object> itemList = items.Cast<object>().Where(item => item != null).ToList();
-                int coreCost = ConfiguredCoreCost;
-                int eyeCost = ConfiguredEyeCost;
-                if (CountItems(itemList, IsSurtlingCore) < coreCost ||
-                    CountItems(itemList, IsGreydwarfEye) < eyeCost)
+                // Valheim exposes its mutable inventory list through GetAllItems. Keep
+                // both membership and stack snapshots so a later failure can be undone.
+                liveItems = GetAllItems(inventory) as IList;
+                if (liveItems == null || liveItems.IsReadOnly || liveItems.IsFixedSize)
                 {
                     return false;
+                }
+                originalItems = liveItems.Cast<object>().ToArray();
+                foreach (object item in originalItems.Where(item => item != null))
+                {
+                    FieldInfo stackField = FindField(item.GetType(), "m_stack");
+                    if (stackField == null)
+                    {
+                        return false;
+                    }
+                    plan.Add(new TollDebit
+                    {
+                        Item = item,
+                        StackField = stackField,
+                        OriginalStack = Convert.ToInt32(stackField.GetValue(item))
+                    });
+                }
+
+                // Allocate each unit only once, across the entire recipe, before mutation.
+                foreach (TollRequirement requirement in toll.Requirements)
+                {
+                    int remaining = requirement.Amount;
+                    foreach (TollDebit debit in plan.Where(debit => ItemMatchesRequirement(debit.Item, requirement)))
+                    {
+                        int amount = Math.Min(remaining, Math.Max(0, debit.OriginalStack - debit.Amount));
+                        debit.Amount += amount;
+                        remaining -= amount;
+                        if (remaining == 0) { break; }
+                    }
+                    if (remaining != 0) { return false; }
                 }
 
                 MethodInfo removeItem = inventory.GetType()
                     .GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
-                    .FirstOrDefault(method =>
+                    .FirstOrDefault(method => method.Name == "RemoveItem" &&
+                        method.GetParameters().Length == 1 &&
+                        plan.Where(debit => debit.Amount > 0).All(debit =>
+                            method.GetParameters()[0].ParameterType.IsInstanceOfType(debit.Item)));
+                if (removeItem == null) { return false; }
+
+                foreach (TollDebit debit in plan.Where(debit => debit.Amount > 0))
+                {
+                    mutationStarted = true;
+                    if (debit.Amount == debit.OriginalStack)
                     {
-                        if (method.Name != "RemoveItem")
+                        object result = removeItem.Invoke(inventory, new[] { debit.Item });
+                        if ((result is bool && !(bool)result) || liveItems.Contains(debit.Item))
                         {
-                            return false;
+                            throw new InvalidOperationException("Inventory refused to remove a toll item.");
                         }
-                        ParameterInfo[] parameters = method.GetParameters();
-                        return parameters.Length == 1 &&
-                               itemList.Any(item => parameters[0].ParameterType.IsInstanceOfType(item));
-                    });
-                if ((coreCost > 0 || eyeCost > 0) && removeItem == null)
-                {
-                    return false;
+                    }
+                    else
+                    {
+                        debit.StackField.SetValue(debit.Item, debit.OriginalStack - debit.Amount);
+                    }
                 }
 
-                if (!ConsumeItemAmount(inventory, itemList, IsSurtlingCore, coreCost, removeItem) ||
-                    !ConsumeItemAmount(inventory, itemList, IsGreydwarfEye, eyeCost, removeItem))
-                {
-                    return false;
-                }
-
-                MethodInfo changed = inventory.GetType().GetMethod(
-                    "Changed", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
-                    null, Type.EmptyTypes, null);
-                if (changed != null)
-                {
-                    changed.Invoke(inventory, null);
-                }
+                NotifyInventoryChanged(inventory);
                 return true;
             }
             catch (Exception exception)
             {
+                if (mutationStarted)
+                {
+                    try
+                    {
+                        foreach (TollDebit debit in plan)
+                        {
+                            debit.StackField.SetValue(debit.Item, debit.OriginalStack);
+                        }
+                        liveItems.Clear();
+                        foreach (object item in originalItems) { liveItems.Add(item); }
+                        NotifyInventoryChanged(inventory);
+                    }
+                    catch (Exception rollbackException)
+                    {
+                        _log.LogError("Could not fully restore the portal toll inventory: " + rollbackException.Message);
+                    }
+                }
                 _log.LogWarning("Could not consume the configured portal toll: " + exception.Message);
                 return false;
             }
         }
 
-        private static int CountItems(IEnumerable<object> items, Func<object, bool> predicate)
+        private static void NotifyInventoryChanged(object inventory)
         {
-            return items.Where(predicate).Sum(item => Math.Max(0, ReadIntField(item, "m_stack", 1)));
+            MethodInfo changed = inventory.GetType().GetMethod(
+                "Changed", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+                null, Type.EmptyTypes, null);
+            if (changed != null) { changed.Invoke(inventory, null); }
         }
 
-        private static bool ConsumeItemAmount(
-            object inventory,
-            IEnumerable<object> items,
-            Func<object, bool> predicate,
-            int amount,
-            MethodInfo removeItem)
+        private static long CountItems(IEnumerable<object> items, Func<object, bool> predicate)
         {
-            int remaining = amount;
-            foreach (object item in items.Where(predicate).ToList())
+            long count = 0L;
+            foreach (object item in items.Where(predicate))
             {
-                if (remaining <= 0)
-                {
-                    break;
-                }
-
-                FieldInfo stackField = FindField(item.GetType(), "m_stack");
-                if (stackField == null)
-                {
-                    return false;
-                }
-
-                int stack = Math.Max(0, Convert.ToInt32(stackField.GetValue(item)));
-                if (stack <= remaining)
-                {
-                    if (removeItem == null ||
-                        !removeItem.GetParameters()[0].ParameterType.IsInstanceOfType(item))
-                    {
-                        return false;
-                    }
-                    removeItem.Invoke(inventory, new[] { item });
-                    remaining -= stack;
-                }
-                else
-                {
-                    stackField.SetValue(item, stack - remaining);
-                    remaining = 0;
-                }
+                count += Math.Max(0, ReadIntField(item, "m_stack", 1));
             }
-            return remaining == 0;
+            return count;
+        }
+
+        private static bool ItemMatchesRequirement(object item, TollRequirement requirement)
+        {
+            if (item == null || requirement == null)
+            {
+                return false;
+            }
+
+            string prefabName = GetItemPrefabName(item);
+            if (!string.IsNullOrEmpty(prefabName))
+            {
+                // A known prefab must match exactly; display-name aliases can otherwise
+                // let one modded item satisfy two different recipe requirements.
+                return string.Equals(prefabName, requirement.PrefabName, StringComparison.OrdinalIgnoreCase);
+            }
+
+            // Preserve the original default toll fallback only when no prefab is available.
+            if (string.Equals(
+                    requirement.PrefabName,
+                    CorePrefabName,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                return IsSurtlingCore(item);
+            }
+            if (string.Equals(
+                    requirement.PrefabName,
+                    EyePrefabName,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                return IsGreydwarfEye(item);
+            }
+            return false;
+        }
+
+        private static string GetItemPrefabName(object item)
+        {
+            return ReadName(ReadField(item, "m_dropPrefab"));
         }
 
         private static bool IsSurtlingCore(object item)
         {
-            object dropPrefab = ReadField(item, "m_dropPrefab");
-            string prefabName = ReadName(dropPrefab);
+            string prefabName = GetItemPrefabName(item);
             if (string.Equals(prefabName, CorePrefabName, StringComparison.OrdinalIgnoreCase))
             {
                 return true;
@@ -1845,8 +2379,7 @@ namespace UnstablePortalsMetalTransport
 
         private static bool IsGreydwarfEye(object item)
         {
-            object dropPrefab = ReadField(item, "m_dropPrefab");
-            string prefabName = ReadName(dropPrefab);
+            string prefabName = GetItemPrefabName(item);
             if (string.Equals(prefabName, EyePrefabName, StringComparison.OrdinalIgnoreCase))
             {
                 return true;
@@ -1950,7 +2483,9 @@ namespace UnstablePortalsMetalTransport
             object player,
             object inventory,
             object sourcePortal,
-            object destinationPortalId)
+            object destinationPortalId,
+            TollRecipe toll,
+            bool isUnstable)
         {
             RemovePendingTrip(player);
             PendingTrips.Add(player, new PendingTrip
@@ -1958,7 +2493,9 @@ namespace UnstablePortalsMetalTransport
                 ExpiresUtc = DateTime.UtcNow + PendingTripLifetime,
                 Inventory = inventory,
                 SourcePortal = sourcePortal,
-                DestinationPortalId = destinationPortalId
+                DestinationPortalId = destinationPortalId,
+                Toll = toll,
+                IsUnstable = isUnstable
             });
         }
 

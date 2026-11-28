@@ -2,14 +2,33 @@
 
 ## 1.3.0
 
+- Keeps stable-toll eligibility checks within portal interactions and preserves travel already permitted by world settings or other mods.
+- Blocks unpaid travel directly at portal entry and clears pending travel state even if the original portal method throws.
+- Blocks travel with a clear message when enabled source protection cannot verify valid portal health.
+- Preserves pulse phase when portal health changes, avoiding abrupt color and pitch jumps.
+- Keeps the audio-discovery retry deadline fixed between attempts so frame updates cannot indefinitely postpone late-audio recovery.
+- Plans the entire toll before mutation and restores item stacks and inventory membership if a later removal fails.
+- Uses exact prefab matching when available, preventing modded display-name aliases from satisfying multiple recipe entries.
+- Adds a game-independent NuGet build option, expanded regressions, and a real Harmony patch-installation smoke test against managed game stand-ins.
+- Adds `Toll.CustomItemCosts`, allowing the complete travel toll to contain any number of vanilla or mod-added item prefabs with configurable quantities.
+- Keeps the existing Surtling Core and Greydwarf Eye costs as the backward-compatible fallback when the custom recipe is blank.
+- Combines duplicate custom entries case-insensitively, consumes the complete recipe only after successful travel, and blocks restricted travel when the recipe is malformed or incomplete.
+- Adds an optional stable-travel toll, disabled by default and configured as 5 Greydwarf Eyes by default. Stable tolls support the same arbitrary-item recipe format and do not trigger instability effects or damage.
+- Treats allow-all-items portals as stable travel when the stable toll is enabled.
 - Adds optional player damage after a successful paid trip: percentage of maximum HP, percentage of current HP, and flat HP.
 - Calculates all enabled player-damage components from one pre-damage health snapshot and applies their sum through Valheim's normal player damage method.
 - Defaults every player-damage component to `0`, preserving the previous behavior after an upgrade.
+- Adds disabled-by-default `Player Damage.PreventPlayerDeath`, which caps configured unstable-travel damage at a 1 HP floor.
 - Adds disabled-by-default source-portal destruction prevention. When enabled, travel is rejected before payment if the configured source damage would destroy the entry portal.
+- Adds `MinimumSourcePortalHealthPercent`, allowing source protection to preserve a configurable post-trip health reserve instead of only preventing destruction.
+- Keeps reserve-blocked portals visually unstable as a warning while rejecting the actual trip before payment.
 - Keeps destination damage outside the destruction-prevention check because a remote destination portal may not be loaded before travel.
+- Adds health-sensitive warning effects: the portal pulse and pitch wobble accelerate as source health falls, while low-health and reserve-blocked portals become increasingly dark-orange biased.
+- Samples health only for active unstable portals at a two-per-second interval, avoiding per-frame health reflection and network work.
 - Adds the project GitHub page to package metadata and the README for source access, issue reports, and feedback.
+- Adds a direct GitHub Issues link, explicit BepInEx requirement, and upgrade instructions for preserving 1.2.2 configuration.
 
-## 1.2.3
+### Maintenance changes since 1.2.2
 
 - Retries audio-source discovery for active portals whose sound components are created after the portal is first captured.
 - Restores altered pitch once when unstable audio is disabled, then stops writing pitch values so other audio mods remain in control.

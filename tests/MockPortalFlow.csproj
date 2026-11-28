@@ -6,17 +6,14 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- Build and exercise the actual net462 DLL; the mocks run under .NET 8. -->
+    <ProjectReference Include="../UnstablePortalsMetalTransport.csproj" ReferenceOutputAssembly="false" SkipGetTargetFrameworkProperties="true" />
     <Reference Include="UnstablePortalsMetalTransport">
-      <HintPath>..\bin\Release\net462\UnstablePortalsMetalTransport.dll</HintPath>
+      <HintPath>../bin/$(Configuration)/net462/UnstablePortalsMetalTransport.dll</HintPath>
     </Reference>
-    <Reference Include="BepInEx">
-      <HintPath>..\..\vendor\bepinex\BepInExPack_Valheim\BepInEx\core\BepInEx.dll</HintPath>
-    </Reference>
-    <Reference Include="0Harmony">
-      <HintPath>..\..\vendor\bepinex\BepInExPack_Valheim\BepInEx\core\0Harmony.dll</HintPath>
-    </Reference>
-    <Reference Include="UnityEngine">
-      <HintPath>..\..\vendor\unity-ref\lib\UnityEngine.dll</HintPath>
-    </Reference>
+    <PackageReference Include="BepInEx.BaseLib" Version="5.4.20" />
+    <!-- The game build retains BepInEx's references; .NET 8 smoke tests need modern detours. -->
+    <PackageReference Include="HarmonyX" Version="2.16.1" />
+    <PackageReference Include="UnityEngine.Modules" Version="2019.4.31" />
   </ItemGroup>
 </Project>
